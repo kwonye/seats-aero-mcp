@@ -6,6 +6,9 @@ import { test } from "node:test";
 import { Client, StreamableHTTPClientTransport } from "@modelcontextprotocol/client";
 import { createMcpHandler } from "@modelcontextprotocol/server";
 
+import { readFileSync } from "node:fs";
+
+import { compareAvailability } from "../src/availability-compare.js";
 import { loadConfig, type AppConfig } from "../src/config.js";
 import { createSeatsAeroMcpServer } from "../src/mcp-server.js";
 import { SeatsAeroClient, type FetchImplementation } from "../src/seats-aero-client.js";
@@ -213,6 +216,76 @@ test("request timeouts abort the upstream request", async () => {
   await assert.rejects(() => client.get("/routes", { source: "united" }), /timed out after 10ms/);
 });
 
+const syntheticAvailability = (
+  JSON.parse(readFileSync(new URL("./fixtures/synthetic-availability.json", import.meta.url), "utf8")) as {
+    data: Array<Record<string, unknown>>;
+  }
+).data;
+
+test("compareAvailability ranks and explains synthetic availability by cabin", () => {
+  const result = compareAvailability(syntheticAvailability);
+
+  assert.equal(result.recordsAnalyzed, 4);
+  assert.equal(result.recordsSkipped, 1);
+  assert.deepEqual(result.cabins.map((cabin) => cabin.cabin), ["economy", "premium", "business", "first"]);
+
+  const economy = result.cabins.find((cabin) => cabin.cabin === "economy")!;
+  // Same mileage: the lower-tax option wins the tie.
+  assert.deepEqual(economy.options.map((option) => option.id), ["synthetic-avail-003", "synthetic-avail-001"]);
+  assert.equal(economy.options[0]?.totalTaxes, 12.5);
+  assert.match(economy.summary, /2 economy option\(s\) across 2 program\(s\)/);
+  assert.match(economy.summary, /30,000 programtwo miles \+ 12\.50 USD \(AAA-BBB on 2030-03-01\)/);
+
+  const business = result.cabins.find((cabin) => cabin.cabin === "business")!;
+  assert.deepEqual(business.options.map((option) => option.mileageCost), [60000, 70000, 85000]);
+  assert.ok(business.options[0]?.notes.includes("lowest mileage in this comparison"));
+  assert.ok(business.options[1]?.notes.some((note) => /only 1 seat/.test(note)));
+  assert.ok(business.options[2]?.notes.includes("15,000 more miles than the best programone option"));
+  assert.ok(!business.options[1]?.notes.some((note) => /more miles/.test(note)));
+  assert.ok(business.options[2]?.notes.includes("mixed carriers (ZZ, QQ)"));
+  assert.ok(business.options[2]?.notes.includes("connecting itinerary"));
+
+  assert.equal(result.cabins.find((cabin) => cabin.cabin === "first")?.optionCount, 0);
+  assert.ok(result.caveats.some((caveat) => /not directly comparable/.test(caveat)));
+});
+
+test("compareAvailability applies cabin, nonstop, seat, and size filters", () => {
+  const result = compareAvailability(syntheticAvailability, {
+    cabins: ["business"],
+    onlyDirect: true,
+    minSeats: 2,
+    maxResultsPerCabin: 1
+  });
+
+  assert.equal(result.cabins.length, 1);
+  const [business] = result.cabins;
+  // 70k option has 1 seat and 85k option connects, so only 60k remains.
+  assert.equal(business?.optionCount, 1);
+  assert.deepEqual(business?.options.map((option) => option.id), ["synthetic-avail-003"]);
+});
+
+test("compare availability tool runs offline for every plan", async () => {
+  for (const plan of ["pro", "commercial"] as const) {
+    const mocked = mockFetch({ body: { shouldNot: "be called" } });
+    const result = await callTool(config(plan), mocked.fetchImplementation, "seats_aero_compare_availability", {
+      availability: syntheticAvailability,
+      cabins: ["economy"]
+    });
+
+    assert.equal(result.isError, undefined);
+    const parsed = JSON.parse(textResult(result));
+    assert.equal(parsed.cabins[0].options[0].id, "synthetic-avail-003");
+    assert.equal(mocked.calls.length, 0, "comparison must not call the Seats.aero API");
+  }
+
+  const emptyMock = mockFetch({ body: { shouldNot: "be called" } });
+  const invalid = await callTool(config("pro"), emptyMock.fetchImplementation, "seats_aero_compare_availability", {
+    availability: []
+  });
+  assert.equal(invalid.isError, true);
+  assert.equal(emptyMock.calls.length, 0);
+});
+
 test("non-loopback HTTP configuration requires a bearer token", () => {
   assert.throws(
     () =>
@@ -277,6 +350,7 @@ test("stdio transport initializes and lists the Seats.aero tools", async () => {
   const tools = ((messages.find((message) => message.id === 2)?.result as Record<string, unknown>)?.tools ?? []) as Array<{ name: string }>;
   assert.ok(tools.some((tool) => tool.name === "seats_aero_get_destinations"));
   assert.ok(tools.some((tool) => tool.name === "seats_aero_refresh_cached_data"));
+  assert.ok(tools.some((tool) => tool.name === "seats_aero_compare_availability"));
 
   child.kill("SIGTERM");
   await Promise.race([once(child, "exit"), new Promise((resolve) => setTimeout(resolve, 2_000))]);

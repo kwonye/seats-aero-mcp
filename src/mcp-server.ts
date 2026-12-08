@@ -1,10 +1,11 @@
 import { McpServer } from "@modelcontextprotocol/server";
 import * as z from "zod/v4";
 
+import { CABINS, compareAvailability } from "./availability-compare.js";
 import type { AppConfig } from "./config.js";
 import { SeatsAeroClient } from "./seats-aero-client.js";
 
-const cabins = ["economy", "premium", "business", "first"] as const;
+const cabins = CABINS;
 const regions = ["North America", "South America", "Africa", "Asia", "Europe", "Oceania"] as const;
 
 const iataCode = z
@@ -75,6 +76,14 @@ const liveSearchSchema = z.object({
   disableFilters: z.boolean().optional(),
   showDynamicPricing: z.boolean().optional(),
   seatCount: z.number().int().min(1).max(9).optional()
+});
+
+const compareAvailabilitySchema = z.object({
+  availability: z.array(z.record(z.string(), z.unknown())).min(1).max(1000),
+  cabins: z.array(z.enum(cabins)).min(1).optional(),
+  maxResultsPerCabin: z.number().int().min(1).max(50).optional(),
+  minSeats: z.number().int().min(1).max(9).optional(),
+  onlyDirect: z.boolean().optional()
 });
 
 export function createSeatsAeroMcpServer(config: AppConfig, client: SeatsAeroClient): McpServer {
@@ -224,6 +233,26 @@ export function createSeatsAeroMcpServer(config: AppConfig, client: SeatsAeroCli
         })
       );
     }
+  );
+
+  server.registerTool(
+    "seats_aero_compare_availability",
+    {
+      title: "Compare Availability",
+      description:
+        "Rank and explain cached availability objects you already have (for example the data array from seats_aero_cached_search or seats_aero_bulk_availability) by cabin, mileage, taxes, nonstop status, and seats. Runs locally: makes no Seats.aero request and uses no API quota.",
+      inputSchema: compareAvailabilitySchema,
+      annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: false }
+    },
+    async (input) =>
+      callTool(async () =>
+        compareAvailability(input.availability, {
+          cabins: input.cabins,
+          maxResultsPerCabin: input.maxResultsPerCabin,
+          minSeats: input.minSeats,
+          onlyDirect: input.onlyDirect
+        })
+      )
   );
 
   return server;

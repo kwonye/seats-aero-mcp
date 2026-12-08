@@ -58,8 +58,17 @@ The MCP endpoint is `/mcp`.
 - `seats_aero_get_destinations`
 - `seats_aero_refresh_cached_data` — Pro only
 - `seats_aero_live_search` — commercial only
+- `seats_aero_compare_availability` — local only; available in every plan
 
 Refresh calls return the upstream asynchronous status. Repeat the same availability IDs to poll; do not use IDs returned by Live Search with other endpoints.
+
+`seats_aero_compare_availability` takes availability objects you already have
+(for example the `data` array from cached search or bulk availability) and
+returns, per cabin, a ranked list with plain-language notes (nonstop vs
+connecting, seats reported, mixed carriers, extra miles versus the same
+program's best option) plus caveats. It runs entirely in the MCP server, makes
+no Seats.aero request, and does not consume API quota. Miles from different
+programs are ranked side by side but are not equivalent in value.
 
 ## Test
 
