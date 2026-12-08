@@ -81,7 +81,7 @@ const liveSearchSchema = z.object({
 const compareAvailabilitySchema = z.object({
   availability: z.array(z.record(z.string(), z.unknown())).min(1).max(1000),
   cabins: z.array(z.enum(cabins)).min(1).optional(),
-  maxResultsPerCabin: z.number().int().min(1).max(50).optional(),
+  maxResultsPerProgram: z.number().int().min(1).max(50).optional(),
   minSeats: z.number().int().min(1).max(9).optional(),
   onlyDirect: z.boolean().optional()
 });
@@ -240,7 +240,7 @@ export function createSeatsAeroMcpServer(config: AppConfig, client: SeatsAeroCli
     {
       title: "Compare Availability",
       description:
-        "Rank and explain cached availability objects you already have (for example the data array from seats_aero_cached_search or seats_aero_bulk_availability) by cabin, mileage, taxes, nonstop status, and seats. Runs locally: makes no Seats.aero request and uses no API quota.",
+        "Group and explain cached availability objects you already have (for example the data array from seats_aero_cached_search or seats_aero_bulk_availability) by cabin and mileage program. Options are ranked only within a program (points are not compared across programs); taxes break ties only within one known currency; a reported seat count of 0 is treated as unknown, and minSeats keeps verified matches separate from unknown counts. Runs locally: makes no Seats.aero request and uses no API quota.",
       inputSchema: compareAvailabilitySchema,
       annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: false }
     },
@@ -248,7 +248,7 @@ export function createSeatsAeroMcpServer(config: AppConfig, client: SeatsAeroCli
       callTool(async () =>
         compareAvailability(input.availability, {
           cabins: input.cabins,
-          maxResultsPerCabin: input.maxResultsPerCabin,
+          maxResultsPerProgram: input.maxResultsPerProgram,
           minSeats: input.minSeats,
           onlyDirect: input.onlyDirect
         })

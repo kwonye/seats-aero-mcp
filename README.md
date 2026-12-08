@@ -64,11 +64,20 @@ Refresh calls return the upstream asynchronous status. Repeat the same availabil
 
 `seats_aero_compare_availability` takes availability objects you already have
 (for example the `data` array from cached search or bulk availability) and
-returns, per cabin, a ranked list with plain-language notes (nonstop vs
-connecting, seats reported, mixed carriers, extra miles versus the same
-program's best option) plus caveats. It runs entirely in the MCP server, makes
-no Seats.aero request, and does not consume API quota. Miles from different
-programs are ranked side by side but are not equivalent in value.
+groups them per cabin by mileage program, with plain-language notes (nonstop vs
+connecting, seats reported, mixed carriers, extra miles versus that program's
+lowest option) plus caveats. It runs entirely in the MCP server, makes no
+Seats.aero request, and does not consume API quota.
+
+- Options are ranked only within one program; points from different programs
+  are never ranked against each other or called "best".
+- Taxes break mileage ties only when the tied options share one known
+  currency. USD values are converted from cents, per the Seats.aero docs
+  example (`1290` USD = $12.90); other currencies keep the raw value and are
+  labelled `unitsConfirmed: false`.
+- A reported remaining-seat count of `0` may mean unknown and is returned as
+  `null`. With `minSeats`, `options` holds only verified matches, and options
+  with unknown counts are listed separately in `unknownSeatCountOptions`.
 
 ## Test
 

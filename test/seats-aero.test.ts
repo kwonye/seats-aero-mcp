@@ -222,46 +222,140 @@ const syntheticAvailability = (
   }
 ).data;
 
-test("compareAvailability ranks and explains synthetic availability by cabin", () => {
+type Comparison = ReturnType<typeof compareAvailability>;
+
+function programGroup(result: Comparison, cabin: string, program: string | null) {
+  const group = result.cabins.find((entry) => entry.cabin === cabin)?.programs.find((entry) => entry.program === program);
+  assert.ok(group, `expected ${cabin}/${program} group`);
+  return group;
+}
+
+test("compareAvailability groups by program and never ranks points across programs", () => {
   const result = compareAvailability(syntheticAvailability);
 
-  assert.equal(result.recordsAnalyzed, 4);
+  assert.equal(result.recordsAnalyzed, 8);
   assert.equal(result.recordsSkipped, 1);
   assert.deepEqual(result.cabins.map((cabin) => cabin.cabin), ["economy", "premium", "business", "first"]);
 
   const economy = result.cabins.find((cabin) => cabin.cabin === "economy")!;
-  // Same mileage: the lower-tax option wins the tie.
-  assert.deepEqual(economy.options.map((option) => option.id), ["synthetic-avail-003", "synthetic-avail-001"]);
-  assert.equal(economy.options[0]?.totalTaxes, 12.5);
-  assert.match(economy.summary, /2 economy option\(s\) across 2 program\(s\)/);
-  assert.match(economy.summary, /30,000 programtwo miles \+ 12\.50 USD \(AAA-BBB on 2030-03-01\)/);
+  // Alphabetical program order (unknown last), not cheapest-first: the 10,000-point
+  // unnamed-program option must not be promoted above the others.
+  assert.deepEqual(economy.programs.map((group) => group.program), ["programone", "programthree", "programtwo", null]);
+  assert.doesNotMatch(economy.summary, /\bbest\b|lowest overall/i);
+  assert.match(economy.summary, /not comparable across programs/);
+
+  for (const cabin of result.cabins) {
+    for (const group of cabin.programs) {
+      for (const option of group.options) {
+        assert.equal(option.program, group.program, "options stay inside their program");
+        assert.ok(!option.notes.some((note) => /lowest mileage in this comparison/.test(note)));
+      }
+    }
+  }
 
   const business = result.cabins.find((cabin) => cabin.cabin === "business")!;
-  assert.deepEqual(business.options.map((option) => option.mileageCost), [60000, 70000, 85000]);
-  assert.ok(business.options[0]?.notes.includes("lowest mileage in this comparison"));
-  assert.ok(business.options[1]?.notes.some((note) => /only 1 seat/.test(note)));
-  assert.ok(business.options[2]?.notes.includes("15,000 more miles than the best programone option"));
-  assert.ok(!business.options[1]?.notes.some((note) => /more miles/.test(note)));
-  assert.ok(business.options[2]?.notes.includes("mixed carriers (ZZ, QQ)"));
-  assert.ok(business.options[2]?.notes.includes("connecting itinerary"));
+  const businessOne = programGroup(result, "business", "programone");
+  assert.deepEqual(businessOne.options.map((option) => option.mileageCost), [70000, 85000]);
+  assert.ok(businessOne.options[0]?.notes.includes("lowest mileage within programone"));
+  assert.ok(businessOne.options[1]?.notes.includes("15,000 more programone miles than its lowest option"));
+  assert.ok(businessOne.options[1]?.notes.includes("mixed carriers (ZZ, QQ)"));
+  // programtwo's cheaper 60,000-point fare is not used as a baseline for programone.
+  assert.deepEqual(programGroup(result, "business", "programtwo").options.map((option) => option.id), ["synthetic-avail-003"]);
+  assert.equal(business.optionCount, 3);
 
-  assert.equal(result.cabins.find((cabin) => cabin.cabin === "first")?.optionCount, 0);
-  assert.ok(result.caveats.some((caveat) => /not directly comparable/.test(caveat)));
+  assert.deepEqual(result.cabins.find((cabin) => cabin.cabin === "first")?.programs, []);
+  assert.ok(result.caveats.some((caveat) => /never ranked against each other/.test(caveat)));
 });
 
-test("compareAvailability applies cabin, nonstop, seat, and size filters", () => {
-  const result = compareAvailability(syntheticAvailability, {
-    cabins: ["business"],
-    onlyDirect: true,
-    minSeats: 2,
-    maxResultsPerCabin: 1
-  });
+test("compareAvailability converts only documented USD taxes and keeps other values raw", () => {
+  const result = compareAvailability(syntheticAvailability, { cabins: ["economy"] });
 
-  assert.equal(result.cabins.length, 1);
-  const [business] = result.cabins;
-  // 70k option has 1 seat and 85k option connects, so only 60k remains.
-  assert.equal(business?.optionCount, 1);
-  assert.deepEqual(business?.options.map((option) => option.id), ["synthetic-avail-003"]);
+  // Documented example: TotalTaxes 1290 with USD means $12.90.
+  const usd = programGroup(result, "economy", "programtwo").options[0]!;
+  assert.deepEqual(usd.taxes, { raw: 1290, currency: "USD", amount: 12.9, unitsConfirmed: true, units: "USD minor units (cents)" });
+  assert.match(programGroup(result, "economy", "programtwo").summary, /12\.90 USD/);
+
+  const eur = programGroup(result, "economy", "programthree").options.find((option) => option.id === "synthetic-avail-006")!;
+  assert.equal(eur.taxes?.raw, 100);
+  assert.equal(eur.taxes?.currency, "EUR");
+  assert.equal(eur.taxes?.amount, undefined);
+  assert.equal(eur.taxes?.unitsConfirmed, false);
+
+  const unknownCurrency = programGroup(result, "economy", null).options[0]!;
+  assert.equal(unknownCurrency.taxes?.currency, null);
+  assert.equal(unknownCurrency.taxes?.unitsConfirmed, false);
+  assert.match(programGroup(result, "economy", null).summary, /raw taxes 500 \(currency unknown\), units unconfirmed/);
+});
+
+test("compareAvailability breaks ties on taxes only within one known currency", () => {
+  const result = compareAvailability(syntheticAvailability, { cabins: ["economy"] });
+
+  // Same program, same mileage, both USD: lower taxes (1290 < 5600) wins even
+  // though the other option has a verified seat count.
+  assert.deepEqual(
+    programGroup(result, "economy", "programone").options.map((option) => option.id),
+    ["synthetic-avail-005", "synthetic-avail-001"]
+  );
+
+  // Same mileage, EUR 100 vs GBP 9000: raw fee numbers are not compared, so the
+  // nonstop option ranks first rather than the smaller raw number.
+  assert.deepEqual(
+    programGroup(result, "economy", "programthree").options.map((option) => option.id),
+    ["synthetic-avail-007", "synthetic-avail-006"]
+  );
+
+  // Deterministic regardless of input order.
+  const reversed = compareAvailability([...syntheticAvailability].reverse(), { cabins: ["economy"] });
+  assert.deepEqual(reversed.cabins, result.cabins);
+});
+
+test("compareAvailability treats zero seats as unknown and separates them under minSeats", () => {
+  const all = compareAvailability(syntheticAvailability, { cabins: ["economy"] });
+  const zeroSeats = programGroup(all, "economy", "programone").options.find((option) => option.id === "synthetic-avail-005")!;
+  assert.equal(zeroSeats.remainingSeats, null);
+  assert.equal(zeroSeats.seatCountKnown, false);
+  assert.ok(zeroSeats.notes.includes("seat count not reported (0 may mean unknown)"));
+  assert.equal(programGroup(all, "economy", "programone").unknownSeatCountOptions, undefined);
+
+  const filtered = compareAvailability(syntheticAvailability, { cabins: ["economy"], minSeats: 2 });
+  const one = programGroup(filtered, "economy", "programone");
+  assert.deepEqual(one.options.map((option) => option.id), ["synthetic-avail-001"]);
+  assert.deepEqual(one.unknownSeatCountOptions?.map((option) => option.id), ["synthetic-avail-005"]);
+  assert.match(one.unknownSeatCountOptions?.[0]?.notes[0] ?? "", /seat count unknown; not verified to have 2\+ seats/);
+  assert.match(one.summary, /1 more with unknown seat count listed separately/);
+
+  const three = programGroup(filtered, "economy", "programthree");
+  assert.deepEqual(three.options.map((option) => option.id), ["synthetic-avail-007"]);
+  assert.deepEqual(three.unknownSeatCountOptions?.map((option) => option.id), ["synthetic-avail-006"]);
+
+  // A missing seat field is unknown too: no verified matches at all.
+  const unnamed = programGroup(filtered, "economy", null);
+  assert.equal(unnamed.optionCount, 0);
+  assert.deepEqual(unnamed.unknownSeatCountOptions?.map((option) => option.id), ["synthetic-avail-008"]);
+  assert.match(unnamed.summary, /No verified unknown program options/);
+
+  // Verified-only count: programone 1 + programthree 1 + programtwo 1.
+  assert.equal(filtered.cabins[0]?.optionCount, 3);
+  assert.ok(filtered.caveats.some((caveat) => /verified matches with 2\+ seats/.test(caveat)));
+
+  // A verified count below the minimum is excluded, not listed as unknown.
+  const strict = compareAvailability(syntheticAvailability, { cabins: ["business"], minSeats: 2 });
+  const businessOne = programGroup(strict, "business", "programone");
+  assert.deepEqual(businessOne.options.map((option) => option.id), ["synthetic-avail-002"]);
+  assert.deepEqual(businessOne.unknownSeatCountOptions, []);
+});
+
+test("compareAvailability applies nonstop and per-program size filters", () => {
+  const result = compareAvailability(syntheticAvailability, {
+    cabins: ["economy"],
+    onlyDirect: true,
+    maxResultsPerProgram: 1
+  });
+  const one = programGroup(result, "economy", "programone");
+  assert.equal(one.optionCount, 2);
+  assert.deepEqual(one.options.map((option) => option.id), ["synthetic-avail-005"]);
+  assert.deepEqual(programGroup(result, "economy", "programthree").options.map((option) => option.id), ["synthetic-avail-007"]);
+  assert.ok(!result.cabins[0]?.programs.some((group) => group.program === "programtwo"));
 });
 
 test("compare availability tool runs offline for every plan", async () => {
@@ -274,7 +368,8 @@ test("compare availability tool runs offline for every plan", async () => {
 
     assert.equal(result.isError, undefined);
     const parsed = JSON.parse(textResult(result));
-    assert.equal(parsed.cabins[0].options[0].id, "synthetic-avail-003");
+    const programTwo = parsed.cabins[0].programs.find((group: { program: string | null }) => group.program === "programtwo");
+    assert.equal(programTwo.options[0].id, "synthetic-avail-003");
     assert.equal(mocked.calls.length, 0, "comparison must not call the Seats.aero API");
   }
 
