@@ -9,7 +9,10 @@
  * Ranking semantics:
  * - Options are grouped by mileage program and ranked only within a program.
  *   Point costs from different programs are never compared or called "best".
- * - Taxes are a tiebreak only when every tied option shares one known currency.
+ * - Cached summary tax fields (Y/W/J/FTotalTaxes) are reported raw; their units
+ *   are not documented, so they are never converted. They break mileage ties
+ *   only as an ordering of provider-reported raw values when every tied option
+ *   shares one known currency.
  * - A reported seat count of 0 is treated as unknown, not as "no seats".
  */
 
@@ -22,13 +25,6 @@ const CABIN_PREFIX: Record<Cabin, "Y" | "W" | "J" | "F"> = {
   business: "J",
   first: "F"
 };
-
-/**
- * Currencies whose TotalTaxes minor-unit encoding is confirmed by the public
- * Seats.aero documentation example (TotalTaxes 1290, USD = $12.90). Other
- * currencies keep their raw value and are labelled as unconfirmed.
- */
-const CONFIRMED_MINOR_UNIT_CURRENCIES: ReadonlySet<string> = new Set(["USD"]);
 
 /** Loose shape of an availability object; unknown fields are ignored. */
 export type AvailabilityRecord = Record<string, unknown>;
@@ -47,12 +43,11 @@ export interface CompareOptions {
 }
 
 export interface TaxInfo {
-  /** Value exactly as reported by Seats.aero. */
+  /** Cached summary value exactly as reported by Seats.aero; never converted. */
   raw: number;
   currency: string | null;
-  /** Major-unit amount; present only when the unit encoding is confirmed. */
-  amount?: number;
-  unitsConfirmed: boolean;
+  /** Always false: units of the cached summary tax fields are not documented. */
+  unitsConfirmed: false;
   units: string;
 }
 
@@ -184,8 +179,10 @@ function compareCabin(
 
 /**
  * Deterministic within-program ranking: mileage ascending; then, only inside a
- * block of equal mileage whose options all share one known currency, taxes
- * ascending; then nonstop first, more verified seats, earlier date, ID.
+ * block of equal mileage whose options all share one known currency, the raw
+ * provider-reported tax values ascending (an ordering of raw values of the same
+ * field, not a converted amount); then nonstop first, more verified seats,
+ * earlier date, ID.
  */
 function rankWithinProgram(options: CabinOption[]): CabinOption[] {
   const sorted = [...options].sort((a, b) => a.mileageCost - b.mileageCost || compareStable(a, b));
@@ -263,19 +260,17 @@ function taxInfo(raw: number | undefined, currency: string | null): TaxInfo | nu
   if (raw === undefined) {
     return null;
   }
-  const normalized = currency?.toUpperCase() ?? null;
-  if (normalized && CONFIRMED_MINOR_UNIT_CURRENCIES.has(normalized)) {
-    return { raw, currency: normalized, amount: raw / 100, unitsConfirmed: true, units: `${normalized} minor units (cents)` };
-  }
-  return { raw, currency: normalized, unitsConfirmed: false, units: "raw value; units unconfirmed" };
+  return {
+    raw,
+    currency: currency?.toUpperCase() ?? null,
+    unitsConfirmed: false,
+    units: "raw provider-reported value; units unconfirmed"
+  };
 }
 
 function formatTaxes(taxes: TaxInfo | null): string {
   if (!taxes) {
     return "taxes not reported";
-  }
-  if (taxes.amount !== undefined) {
-    return `${taxes.amount.toFixed(2)} ${taxes.currency}`;
   }
   return `raw taxes ${taxes.raw}${taxes.currency ? ` ${taxes.currency}` : " (currency unknown)"}, units unconfirmed`;
 }
@@ -350,7 +345,7 @@ function buildCaveats(comparisons: CabinComparison[], minSeats: number | undefin
   const caveats = [
     "Results come from cached availability supplied as input and may be stale; confirm with the airline or program before transferring points.",
     "Options are ranked only within one mileage program. Points from different programs have different values and are never ranked against each other.",
-    "Taxes are converted only for USD (minor units, per the Seats.aero documentation example); other values are kept raw with units unconfirmed, and taxes in different or unknown currencies are never compared.",
+    "Tax values are the raw cached summary fields as reported by Seats.aero; their units are not documented, so they are not converted. Raw values only break mileage ties within one known shared currency and are never compared across different or unknown currencies.",
     "A reported remaining-seat count of 0 may mean unknown and is shown as null."
   ];
   if (minSeats !== undefined) {

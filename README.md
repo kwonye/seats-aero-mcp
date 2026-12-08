@@ -71,10 +71,13 @@ Seats.aero request, and does not consume API quota.
 
 - Options are ranked only within one program; points from different programs
   are never ranked against each other or called "best".
-- Taxes break mileage ties only when the tied options share one known
-  currency. USD values are converted from cents, per the Seats.aero docs
-  example (`1290` USD = $12.90); other currencies keep the raw value and are
-  labelled `unitsConfirmed: false`.
+- Tax values come from the cached summary fields (`YTotalTaxes`,
+  `WTotalTaxes`, `JTotalTaxes`, `FTotalTaxes`), whose units are not
+  documented. They are always returned raw with their currency and
+  `unitsConfirmed: false`, never converted. When tied options in one program
+  share a single known currency, the raw provider-reported values are used to
+  order them; raw values are never compared across different or unknown
+  currencies.
 - A reported remaining-seat count of `0` may mean unknown and is returned as
   `null`. With `minSeats`, `options` holds only verified matches, and options
   with unknown counts are listed separately in `unknownSeatCountOptions`.

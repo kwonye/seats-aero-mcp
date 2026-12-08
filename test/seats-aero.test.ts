@@ -267,31 +267,41 @@ test("compareAvailability groups by program and never ranks points across progra
   assert.ok(result.caveats.some((caveat) => /never ranked against each other/.test(caveat)));
 });
 
-test("compareAvailability converts only documented USD taxes and keeps other values raw", () => {
+test("compareAvailability reports cached summary taxes raw with units unconfirmed", () => {
   const result = compareAvailability(syntheticAvailability, { cabins: ["economy"] });
 
-  // Documented example: TotalTaxes 1290 with USD means $12.90.
+  // Summary YTotalTaxes is never converted, including USD.
   const usd = programGroup(result, "economy", "programtwo").options[0]!;
-  assert.deepEqual(usd.taxes, { raw: 1290, currency: "USD", amount: 12.9, unitsConfirmed: true, units: "USD minor units (cents)" });
-  assert.match(programGroup(result, "economy", "programtwo").summary, /12\.90 USD/);
+  assert.deepEqual(usd.taxes, {
+    raw: 1290,
+    currency: "USD",
+    unitsConfirmed: false,
+    units: "raw provider-reported value; units unconfirmed"
+  });
+  assert.match(programGroup(result, "economy", "programtwo").summary, /raw taxes 1290 USD, units unconfirmed/);
+  assert.doesNotMatch(JSON.stringify(result), /12\.9|"amount"/);
 
   const eur = programGroup(result, "economy", "programthree").options.find((option) => option.id === "synthetic-avail-006")!;
-  assert.equal(eur.taxes?.raw, 100);
-  assert.equal(eur.taxes?.currency, "EUR");
-  assert.equal(eur.taxes?.amount, undefined);
-  assert.equal(eur.taxes?.unitsConfirmed, false);
+  assert.deepEqual(eur.taxes, {
+    raw: 100,
+    currency: "EUR",
+    unitsConfirmed: false,
+    units: "raw provider-reported value; units unconfirmed"
+  });
 
   const unknownCurrency = programGroup(result, "economy", null).options[0]!;
   assert.equal(unknownCurrency.taxes?.currency, null);
   assert.equal(unknownCurrency.taxes?.unitsConfirmed, false);
   assert.match(programGroup(result, "economy", null).summary, /raw taxes 500 \(currency unknown\), units unconfirmed/);
+  assert.ok(result.caveats.some((caveat) => /not converted/.test(caveat)));
 });
 
 test("compareAvailability breaks ties on taxes only within one known currency", () => {
   const result = compareAvailability(syntheticAvailability, { cabins: ["economy"] });
 
-  // Same program, same mileage, both USD: lower taxes (1290 < 5600) wins even
-  // though the other option has a verified seat count.
+  // Same program, same mileage, both USD: the lower raw provider-reported value
+  // (1290 < 5600) orders first even though the other option has a verified
+  // seat count. Only raw values are ordered; nothing is converted.
   assert.deepEqual(
     programGroup(result, "economy", "programone").options.map((option) => option.id),
     ["synthetic-avail-005", "synthetic-avail-001"]
