@@ -1,0 +1,152 @@
+# This privileged job never checks out PR code or consumes its artifacts.
+# The release workflows remain explicit tag/release/dispatch actions.
+name: Dependabot automatic merge
+
+on:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+
+permissions: {}
+
+jobs:
+  merge:
+    if: >-
+      github.event.workflow_run.event == 'pull_request' &&
+      github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.actor.id == 49699333
+    concurrency:
+      group: dependabot-package-merge
+      cancel-in-progress: false
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: read
+      contents: write
+      pull-requests: read
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Verify the exact tested revision and squash merge
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import re
+          import urllib.request
+          from pathlib import Path
+
+          REPO = "kwonye/seats-aero-mcp"
+          CI_ID = 340804833
+          ECOSYSTEM = "npm_and_yarn"
+          LOCKFILE = "package-lock.json"
+          REQUIRED = {"verify":["Install dependencies","Run tests","Build package"]}
+
+          def stop(reason):
+              print(f"Not eligible: {reason}")
+              raise SystemExit(0)
+
+          def request(path, data=None):
+              url = f"https://api.github.com/repos/{REPO}/{path}"
+              req = urllib.request.Request(
+                  url,
+                  data=None if data is None else json.dumps(data).encode(),
+                  method="GET" if data is None else "PUT",
+                  headers={
+                      "Authorization": f"Bearer {os.environ['GH_TOKEN']}",
+                      "Accept": "application/vnd.github+json",
+                      "Content-Type": "application/json",
+                      "X-GitHub-Api-Version": "2022-11-28",
+                  },
+              )
+              with urllib.request.urlopen(req, timeout=20) as response:
+                  return json.load(response)
+
+          def bot(user):
+              return user and user["id"] == 49699333 and user["login"] == "dependabot[bot]"
+
+          if os.environ["GITHUB_REPOSITORY"] != REPO:
+              stop("not the configured repository")
+          event = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text())
+          run = event["workflow_run"]
+          if (run["workflow_id"] != CI_ID or run["path"] != ".github/workflows/ci.yml"
+                  or run["event"] != "pull_request" or run["conclusion"] != "success"
+                  or not bot(run["actor"]) or len(run["pull_requests"]) != 1):
+              stop("no successful, linked Dependabot PR CI run")
+          link = run["pull_requests"][0]
+          number = int(link["number"])
+          head, base = link["head"]["sha"], link["base"]["sha"]
+          if (head != run["head_sha"] or
+                  not all(re.fullmatch(r"[0-9a-f]{40}", sha) for sha in (head, base))):
+              stop("check is not for the linked PR head")
+
+          def verify_pr(pr):
+              if (not bot(pr["user"]) or pr["state"] != "open" or pr["draft"]
+                      or pr["base"]["ref"] != "main" or pr["base"]["sha"] != base
+                      or pr["head"]["sha"] != head or pr["head"]["ref"] != run["head_branch"]
+                      or (pr["head"]["repo"] or {}).get("full_name") != REPO
+                      or (pr["base"]["repo"] or {}).get("full_name") != REPO
+                      or any(label["name"].lower() in {"no-automerge", "do-not-merge"} for label in pr["labels"])):
+                  stop("PR identity, revision, or merge policy changed")
+              pattern = rf"dependabot/{re.escape(ECOSYSTEM)}/minor-and-patch-[0-9a-f]+"
+              if not re.fullmatch(pattern, pr["head"]["ref"]):
+                  stop("not a grouped package patch/minor update")
+
+          pr = request(f"pulls/{number}")
+          verify_pr(pr)
+          if pr["commits"] != 1 or not 1 <= pr["changed_files"] <= 2:
+              stop("unexpected number of changes")
+          files = request(f"pulls/{number}/files")
+          names = {item["filename"] for item in files if item["status"] == "modified"}
+          if (len(files) != pr["changed_files"] or len(names) != len(files)
+                  or LOCKFILE not in names or not names <= {LOCKFILE, "package.json"}):
+              stop("contains non-dependency files")
+          commits = request(f"pulls/{number}/commits")
+          commit = commits[0] if len(commits) == 1 else None
+          if (not commit or commit["sha"] != head or not bot(commit["author"])
+                  or (commit["committer"] or {}).get("login") != "web-flow"
+                  or not commit["commit"]["verification"]["verified"]
+                  or [p["sha"] for p in commit["parents"]] != [base]):
+              stop("expected one verified bot commit directly on the tested base")
+          # Dependabot appends structured update metadata to its signed commit.
+          metadata = re.findall(
+              r"\n---\nupdated-dependencies:\n(.*?)\n\.\.\.(?:\n|$)",
+              commit["commit"]["message"], re.S,
+          )
+          if len(metadata) != 1:
+              stop("missing or ambiguous update metadata")
+          chunks = re.split(r"(?m)^- dependency-name: ", metadata[0])
+          if chunks[0] or len(chunks) < 2:
+              stop("invalid update metadata")
+          for chunk in chunks[1:]:
+              kind = re.findall(r"(?m)^  update-type: ([^\n]+)$", chunk)
+              group = re.findall(r"(?m)^  dependency-group: ([^\n]+)$", chunk)
+              if kind not in (["version-update:semver-patch"], ["version-update:semver-minor"]) or group != ["minor-and-patch"]:
+                  stop("an update is not explicitly patch/minor")
+
+          jobs = request(f"actions/runs/{int(run['id'])}/attempts/{int(run['run_attempt'])}/jobs")
+          if jobs["total_count"] != len(REQUIRED):
+              stop("unexpected CI jobs")
+          actual = {job["name"]: job for job in jobs["jobs"]}
+          for name, steps in REQUIRED.items():
+              job = actual.get(name)
+              if not job or job["conclusion"] != "success" or job["head_sha"] != head:
+                  stop("required CI job did not pass")
+              passed = {step["name"] for step in job["steps"] if step["conclusion"] == "success"}
+              if not set(steps) <= passed:
+                  stop("required build/test steps did not run successfully")
+
+          reviews = request(f"pulls/{number}/reviews?per_page=100")
+          if len(reviews) == 100 or any(review["state"] == "CHANGES_REQUESTED" for review in reviews):
+              stop("requires human review")
+          if request("branches/main")["commit"]["sha"] != base:
+              stop("base has moved since CI")
+          verify_pr(request(f"pulls/{number}"))
+          # GitHub rejects the write if the head changed. Do not bypass rules,
+          # approve the PR, or fall back to a branch push after a rejection.
+          merged = request(f"pulls/{number}/merge", {"merge_method": "squash", "sha": head})
+          if not merged.get("merged"):
+              raise SystemExit("GitHub declined the merge")
+          print(f"Merged checked Dependabot PR #{number}.")
+          PY
