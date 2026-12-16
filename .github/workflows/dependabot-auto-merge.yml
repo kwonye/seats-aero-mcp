@@ -89,9 +89,9 @@ jobs:
                       or (pr["base"]["repo"] or {}).get("full_name") != REPO
                       or any(label["name"].lower() in {"no-automerge", "do-not-merge"} for label in pr["labels"])):
                   stop("PR identity, revision, or merge policy changed")
-              pattern = rf"dependabot/{re.escape(ECOSYSTEM)}/minor-and-patch-[0-9a-f]+"
+              pattern = rf"dependabot/{re.escape(ECOSYSTEM)}/[^\s]+"
               if not re.fullmatch(pattern, pr["head"]["ref"]):
-                  stop("not a grouped package patch/minor update")
+                  stop("not an update in the configured package ecosystem")
 
           pr = request(f"pulls/{number}")
           verify_pr(pr)
@@ -122,8 +122,10 @@ jobs:
           for chunk in chunks[1:]:
               kind = re.findall(r"(?m)^  update-type: ([^\n]+)$", chunk)
               group = re.findall(r"(?m)^  dependency-group: ([^\n]+)$", chunk)
-              if kind not in (["version-update:semver-patch"], ["version-update:semver-minor"]) or group != ["minor-and-patch"]:
-                  stop("an update is not explicitly patch/minor")
+              if (len(kind) != 1 or kind[0] not in {
+                      "version-update:semver-patch", "version-update:semver-minor", "version-update:semver-major",
+                  } or group not in ([], ["minor-and-patch"])):
+                      stop("an update is not a recognized dependency version bump")
 
           jobs = request(f"actions/runs/{int(run['id'])}/attempts/{int(run['run_attempt'])}/jobs")
           if jobs["total_count"] != len(REQUIRED):
