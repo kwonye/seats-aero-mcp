@@ -151,13 +151,15 @@ function compareCabin(
   // Programs are listed alphabetically (unknown last), never by price.
   const programNames = [...groups.keys()].sort(compareProgramNames);
   const programs = programNames.map((program) => {
-    const ranked = rankWithinProgram(groups.get(program)!);
-    let matches = ranked;
-    let unknown: CabinOption[] | undefined;
-    if (minSeats !== undefined) {
-      matches = ranked.filter((option) => option.remainingSeats !== null && option.remainingSeats >= minSeats);
-      unknown = ranked.filter((option) => option.remainingSeats === null);
-    }
+    const candidates = groups.get(program)!;
+    // An option excluded by the party's seat requirement must not suppress a
+    // same-currency tiebreak between the options still shown together.
+    const matches = rankWithinProgram(minSeats === undefined
+      ? candidates
+      : candidates.filter((option) => option.remainingSeats !== null && option.remainingSeats >= minSeats));
+    const unknown = minSeats === undefined
+      ? undefined
+      : rankWithinProgram(candidates.filter((option) => option.remainingSeats === null));
     annotateWithinProgram(matches, program);
     unknown?.forEach((option) => option.notes.unshift(`seat count unknown; not verified to have ${minSeats}+ seats`));
 

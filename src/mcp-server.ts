@@ -12,7 +12,10 @@ const iataCode = z
   .string()
   .regex(/^[A-Za-z]{3}$/, "must be a three-letter IATA airport code")
   .transform((value) => value.toUpperCase());
-const date = z.string().regex(/^\d{4}-\d{2}-\d{2}$/, "must use YYYY-MM-DD format");
+const date = z.iso.date("must be a valid date in YYYY-MM-DD format");
+const validDateRange = ({ startDate, endDate }: { startDate?: string; endDate?: string }) =>
+  startDate === undefined || endDate === undefined || startDate <= endDate;
+const dateRangeError = { message: "endDate must be on or after startDate", path: ["endDate"] };
 const nonNegativeInteger = z.number().int().min(0);
 const positiveInteger = z.number().int().positive();
 
@@ -32,7 +35,7 @@ const cachedSearchSchema = z.object({
   sources: z.array(z.string().min(1)).min(1).optional(),
   minifyTrips: z.boolean().optional(),
   cabins: z.array(z.enum(cabins)).min(1).optional()
-});
+}).refine(validDateRange, dateRangeError);
 
 const bulkAvailabilitySchema = z.object({
   source: z.string().min(1),
@@ -45,7 +48,7 @@ const bulkAvailabilitySchema = z.object({
   cursor: nonNegativeInteger.optional(),
   skip: nonNegativeInteger.optional(),
   includeFiltered: z.boolean().optional()
-});
+}).refine(validDateRange, dateRangeError);
 
 const getTripsSchema = z.object({
   id: z.string().min(1),

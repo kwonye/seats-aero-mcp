@@ -103,6 +103,43 @@ test("serializes GET requests and sends the raw Partner-Authorization key", asyn
   assert.equal(new Headers(mocked.calls[0]?.init?.headers).get("Authorization"), null);
 });
 
+test("award searches reject impossible or reversed dates before using the API", async () => {
+  const invalidCases = [
+    ["seats_aero_cached_search", {
+      originAirports: ["SEA"], destinationAirports: ["HND"], startDate: "2027-02-29"
+    }, /valid date/i],
+    ["seats_aero_cached_search", {
+      originAirports: ["SEA"], destinationAirports: ["HND"], startDate: "2028-03-01", endDate: "2028-02-29"
+    }, /endDate must be on or after startDate/i],
+    ["seats_aero_bulk_availability", {
+      source: "aeroplan", startDate: "2028-04-01", endDate: "2028-04-00"
+    }, /valid date/i],
+    ["seats_aero_bulk_availability", {
+      source: "aeroplan", startDate: "2028-04-02", endDate: "2028-04-01"
+    }, /endDate must be on or after startDate/i],
+    ["seats_aero_live_search", {
+      source: "aeroplan", originAirport: "SEA", destinationAirport: "HND", departureDate: "2028-04-31"
+    }, /valid date/i]
+  ] as const;
+  const mocked = mockFetch({ body: { data: [] } });
+
+  for (const [name, args, error] of invalidCases) {
+    const invalid = await callTool(config("commercial"), mocked.fetchImplementation, name, args);
+    assert.equal(invalid.isError, true, name);
+    assert.match(textResult(invalid), error);
+  }
+  assert.equal(mocked.calls.length, 0);
+
+  const valid = await callTool(config("commercial"), mocked.fetchImplementation, "seats_aero_cached_search", {
+    originAirports: ["SEA"], destinationAirports: ["HND"], startDate: "2028-02-29", endDate: "2028-02-29"
+  });
+  assert.equal(valid.isError, undefined);
+  assert.equal(mocked.calls.length, 1);
+  const query = new URL(mocked.calls[0]!.url).searchParams;
+  assert.equal(query.get("start_date"), "2028-02-29");
+  assert.equal(query.get("end_date"), "2028-02-29");
+});
+
 test("get destinations requires exactly one direction and serializes it", async () => {
   const mocked = mockFetch({ body: [{ airport: "JFK" }] });
   const result = await callTool(config("pro"), mocked.fetchImplementation, "seats_aero_get_destinations", {
@@ -353,6 +390,21 @@ test("compareAvailability treats zero seats as unknown and separates them under 
   const businessOne = programGroup(strict, "business", "programone");
   assert.deepEqual(businessOne.options.map((option) => option.id), ["synthetic-avail-002"]);
   assert.deepEqual(businessOne.unknownSeatCountOptions, []);
+});
+
+test("compareAvailability ranks same-currency fares after applying the party's minimum seat count", () => {
+  const fare = { Source: "aeroplan", YAvailable: true, YMileageCost: 25000, YDirect: true };
+  const result = compareAvailability([
+    { ...fare, ID: "cheaper", YRemainingSeats: 2, YTotalTaxes: 1500, TaxesCurrency: "USD" },
+    { ...fare, ID: "more-expensive", YRemainingSeats: 3, YTotalTaxes: 5500, TaxesCurrency: "USD" },
+    { ...fare, ID: "too-few", YRemainingSeats: 1, YTotalTaxes: 500, TaxesCurrency: "CAD" },
+    { ...fare, ID: "unknown-count", YRemainingSeats: 0, YTotalTaxes: 200, TaxesCurrency: "EUR" }
+  ], { cabins: ["economy"], minSeats: 2, maxResultsPerProgram: 1 });
+
+  const aeroplan = programGroup(result, "economy", "aeroplan");
+  assert.equal(aeroplan.optionCount, 2);
+  assert.deepEqual(aeroplan.options.map((option) => option.id), ["cheaper"]);
+  assert.deepEqual(aeroplan.unknownSeatCountOptions?.map((option) => option.id), ["unknown-count"]);
 });
 
 test("compareAvailability applies nonstop and per-program size filters", () => {
