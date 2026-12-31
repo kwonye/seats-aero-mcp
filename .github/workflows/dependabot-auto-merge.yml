@@ -34,7 +34,7 @@ jobs:
     steps:
       # Run only this trusted workflow. Never check out PR code or consume its artifacts.
       # Changes to workflows or release automation need separate pin and behavior review.
-      - name: Verify the signed update and current CI before squash merging
+      - name: Fast-forward main only from the verified base to the signed head
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
@@ -59,6 +59,7 @@ jobs:
           EXTRA_CHECKS = set()
           REQUIRED_STATUSES = set()
           DISPATCH_ONLY = set()
+          MERGE_WORKFLOW = 'dependabot-auto-merge.yml'
           BOT = 49699333
 
 
@@ -72,7 +73,8 @@ jobs:
 
 
           def api(path, method="GET", **fields):
-              args = ["gh", "api", "--method", method, f"repos/{REPO}/{path}"]
+              endpoint = "graphql" if path == "graphql" else f"repos/{REPO}/{path}"
+              args = ["gh", "api", "--method", method, endpoint]
               if path == "dependabot/updates":
                   args.extend(["-H", "X-GitHub-Api-Version: 2026-03-10"])
               if fields:
@@ -89,6 +91,8 @@ jobs:
           def verify_pr(pr, head, branch):
               require(is_bot(pr["user"]) and pr["state"] == "open" and pr["draft"] is False
                       and pr["base"]["ref"] == "main" and pr["base"]["repo"]["full_name"] == REPO
+                      and pr["base"]["repo"]["default_branch"] == "main"
+                      and str(pr["base"]["repo"]["id"]) == os.environ["GITHUB_REPOSITORY_ID"]
                       and (pr["head"]["repo"] or {}).get("full_name") == REPO
                       and pr["head"]["sha"] == head and pr["head"]["ref"] == branch
                       and branch.startswith(PREFIX) and re.fullmatch("[0-9a-f]{40}", head)
@@ -206,6 +210,55 @@ jobs:
                       and REQUIRED_STATUSES <= {s["context"] for s in status["statuses"]}, "commit status not green")
 
 
+          def fast_forward(path, branch, base, head, repository_id):
+              main = api("branches/main")
+              require(main["protected"] is False and main["commit"]["sha"] == base,
+                      "main moved or requires a protected-branch merge path")
+              # updateRefs enforces beforeOid at write time. Never rebuild the candidate
+              # on a different base, update the bot branch, or fall back to a PR merge.
+              query = """mutation LandVerifiedHead($input: UpdateRefsInput!) {
+                updateRefs(input: $input) { clientMutationId }
+              }"""
+              mutation = {
+                  "repositoryId": repository_id,
+                  "clientMutationId": head,
+                  "refUpdates": [{"name": "refs/heads/main", "beforeOid": base,
+                                  "afterOid": head, "force": False}],
+              }
+              response = api("graphql", "POST", query=query, variables={"input": mutation})
+              if response.get("errors") or response["data"]["updateRefs"]["clientMutationId"] != head:
+                  raise SystemExit("Unable to confirm the conditional fast-forward. Inspect main before retrying.")
+
+              # GitHub marks a directly integrated PR as merged asynchronously. Read only
+              # after the single write, even when the PR or branch receipt is delayed.
+              for delay in (0, 2, 4, 8, 16, 30):
+                  if delay:
+                      time.sleep(delay)
+                  receipt = api(path)
+                  tip = api("git/ref/heads/main")["object"]["sha"]
+                  if (receipt["base"]["ref"] != "main" or receipt["base"]["repo"]["node_id"] != repository_id
+                          or receipt["head"]["sha"] != head or receipt["head"]["ref"] != branch
+                          or tip not in {base, head}):
+                      break
+                  if (tip == head and receipt["state"] == "closed" and receipt["merged"] is True
+                          and receipt["merge_commit_sha"] == head):
+                      return
+              raise SystemExit("Unconfirmed fast-forward or PR receipt. Inspect main and the PR. No retry.")
+
+
+          def first_schedule(tip):
+              # At most one refresh per main revision, even if a previous POST timed out.
+              if os.environ["GITHUB_RUN_ATTEMPT"] != "1":
+                  return False
+              runs = api(f"actions/workflows/{MERGE_WORKFLOW}/runs?event=schedule&head_sha={tip}&per_page=2")
+              if runs["total_count"] != 1 or len(runs["workflow_runs"]) != 1:
+                  return False
+              run = runs["workflow_runs"][0]
+              return (str(run["id"]) == os.environ["GITHUB_RUN_ID"] and run["run_attempt"] == 1
+                      and run["event"] == "schedule" and run["head_sha"] == tip
+                      and run["head_branch"] == "main" and run["path"] == ".github/workflows/" + MERGE_WORKFLOW)
+
+
           def consider(number, head, branch, tip):
               path = f"pulls/{number}"
               pr = api(path)
@@ -216,6 +269,8 @@ jobs:
                   # Only the scheduled recovery pass may request a fresh native Dependabot update.
                   # Never append a merge commit or reuse the stale checks on a new base.
                   print(f"#{number} needs a fresh signed head on main.")
+                  if os.environ["GITHUB_EVENT_NAME"] == "schedule":
+                      check_rollup(head, verify_ci(number, head, base, branch))
                   return "stale"
               require(pr["base"]["sha"] == base, "different PR base")
               comparison = api(f"compare/{base}...{head}")
@@ -245,14 +300,8 @@ jobs:
               require(final["mergeable"] is True and final["mergeable_state"] == "clean"
                       and final["base"]["sha"] == base and api("git/ref/heads/main")["object"]["sha"] == base,
                       "main or PR readiness changed")
-              merged = api(f"{path}/merge", "PUT", merge_method="squash", sha=head)
-              if merged.get("merged") is not True:
-                  raise SystemExit("GitHub declined the merge")
-              receipt = api(path)
-              if not (receipt["merged"] and receipt["head"]["sha"] == head and receipt["base"]["ref"] == "main"
-                      and receipt["merge_commit_sha"] == merged["sha"] == api("git/ref/heads/main")["object"]["sha"]):
-                  raise SystemExit("Inspect the merge receipt and branch before taking further action")
-              print(f"Merged #{number} at {merged['sha']} from {head}.")
+              fast_forward(path, branch, base, head, final["base"]["repo"]["node_id"])
+              print(f"Merged #{number} by fast-forward from {base} to {head}.")
               return "merged"
 
 
@@ -288,9 +337,10 @@ jobs:
                       stale |= result == "stale"
                   except Hold as error:
                       print(f"Holding #{number}: {error}")
-              if stale and event == "schedule" and api("git/ref/heads/main")["object"]["sha"] == tip:
+              if (stale and event == "schedule" and first_schedule(tip)
+                      and api("git/ref/heads/main")["object"]["sha"] == tip):
                   job = api("dependabot/updates", "POST", package_ecosystem=ECOSYSTEM, directory=DIRECTORY)
-                  print(f"Requested Dependabot version check {job['job_id']}. New heads still require fresh CI.")
+                  print(f"Dependabot version check {job['job_id']}. New heads still require fresh CI.")
 
 
           if __name__ == "__main__":
